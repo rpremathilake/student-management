@@ -14,12 +14,14 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Maven Build and Test
+    name: Maven Build, Test and SonarCloud SAST
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -29,10 +31,21 @@ jobs:
           cache: maven
 
       - name: Build and Test
-        run: mvn clean verify
+        run: mvn -B clean verify
+
+      # Run SonarCloud analysis and enforce its Quality Gate
+      - name: SonarCloud Analysis and Quality Gate
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.organization=rpremathilake \
+            -Dsonar.projectKey=rpremathilake_student-management \
+            -Dsonar.qualitygate.wait=true
 
   docker-security-scan:
-    name: Docker Build and Trivy Scan
+    name: Docker Build, Trivy Scan and ECR Push
     needs: build-and-test
     runs-on: ubuntu-latest
 
@@ -40,15 +53,42 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Build Docker image with Git commit SHA
       - name: Build Docker Image
         run: |
           docker build -t student-management:${{ github.sha }} .
 
+      # Install Trivy
       - name: Install Trivy
-        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514
         with:
           version: latest
 
+      # Fail the pipeline if critical vulnerabilities are found
       - name: Scan Docker Image
         run: |
           trivy image --severity CRITICAL --exit-code 1 student-management:${{ github.sha }}
+
+      # Authenticate to AWS only on pushes to main
+      - name: Configure AWS Credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # Login to Amazon ECR
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Publish the validated image to ECR
+      - name: Push Docker Image to ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag student-management:${{ github.sha }} \
+            540583815243.dkr.ecr.ap-southeast-2.amazonaws.com/student-management:${{ github.sha }}
+
+          docker push \
+            540583815243.dkr.ecr.ap-southeast-2.amazonaws.com/student-management:${{ github.sha }}
